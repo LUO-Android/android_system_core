@@ -76,6 +76,7 @@ char* locale;
 #define BATTERY_UNKNOWN_TIME (2 * MSEC_PER_SEC)
 #define POWER_ON_KEY_TIME (2 * MSEC_PER_SEC)
 #define UNPLUGGED_SHUTDOWN_TIME (10 * MSEC_PER_SEC)
+#define INITIAL_UNPLUGGED_SHUTDOWN_TIME (1500LL)
 #define UNPLUGGED_DISPLAY_TIME (3 * MSEC_PER_SEC)
 #define MAX_BATT_LEVEL_WAIT_TIME (3 * MSEC_PER_SEC)
 
@@ -102,6 +103,7 @@ struct key_state {
 struct charger {
     bool have_battery_state;
     bool charger_connected;
+    bool ever_connected;
     bool screen_blanked;
     int64_t next_screen_transition;
     int64_t next_key_check;
@@ -518,19 +520,25 @@ static void handle_power_supply_state(charger* charger, int64_t now) {
     if (!charger->charger_connected) {
         request_suspend(false);
         if (charger->next_pwr_check == -1) {
-            /* Last cycle would have stopped at the extreme top of battery-icon
-             * Need to show the correct level corresponding to capacity.
-             *
-             * Reset next_screen_transition to update screen immediately.
-             * Reset & kick animation to show complete animation cycles
-             * when charger disconnected.
-             */
-            charger->next_screen_transition = now - 1;
-            reset_animation(charger->batt_anim);
-            kick_animation(charger->batt_anim);
-            charger->next_pwr_check = now + UNPLUGGED_SHUTDOWN_TIME;
-            LOGW("[%" PRId64 "] device unplugged: shutting down in %" PRId64 " (@ %" PRId64 ")\n",
-                 now, (int64_t)UNPLUGGED_SHUTDOWN_TIME, charger->next_pwr_check);
+            if (!charger->ever_connected) {
+                charger->next_pwr_check = now + INITIAL_UNPLUGGED_SHUTDOWN_TIME;
+                LOGW("[%" PRId64 "] device booted without supply: shutting down in %" PRId64 " (@ %" PRId64 ")\n",
+                     now, (int64_t)INITIAL_UNPLUGGED_SHUTDOWN_TIME, charger->next_pwr_check);
+            } else {
+                /* Last cycle would have stopped at the extreme top of battery-icon
+                 * Need to show the correct level corresponding to capacity.
+                 *
+                 * Reset next_screen_transition to update screen immediately.
+                 * Reset & kick animation to show complete animation cycles
+                 * when charger disconnected.
+                 */
+                charger->next_screen_transition = now - 1;
+                reset_animation(charger->batt_anim);
+                kick_animation(charger->batt_anim);
+                charger->next_pwr_check = now + UNPLUGGED_SHUTDOWN_TIME;
+                LOGW("[%" PRId64 "] device unplugged: shutting down in %" PRId64 " (@ %" PRId64 ")\n",
+                     now, (int64_t)UNPLUGGED_SHUTDOWN_TIME, charger->next_pwr_check);
+            }
         } else if (now >= charger->next_pwr_check) {
             LOGW("[%" PRId64 "] shutting down\n", now);
             reboot(RB_POWER_OFF);
@@ -539,7 +547,7 @@ static void handle_power_supply_state(charger* charger, int64_t now) {
         }
     } else {
         /* online supply present, reset shutdown timer if set */
-        if (charger->next_pwr_check != -1) {
+        if (!charger->ever_connected || charger->next_pwr_check != -1) {
             /* Reset next_screen_transition to update screen immediately.
              * Reset & kick animation to show complete animation cycles
              * when charger connected again.
@@ -550,6 +558,7 @@ static void handle_power_supply_state(charger* charger, int64_t now) {
             kick_animation(charger->batt_anim);
             LOGW("[%" PRId64 "] device plugged in: shutdown cancelled\n", now);
         }
+        charger->ever_connected = true;
         charger->next_pwr_check = -1;
     }
 }
@@ -572,13 +581,18 @@ void healthd_mode_charger_battery_update(android::BatteryProperties* props) {
 
     charger->charger_connected =
         props->chargerAcOnline || props->chargerUsbOnline || props->chargerWirelessOnline;
+    if (charger->charger_connected) {
+        charger->ever_connected = true;
+    }
 
     if (!charger->have_battery_state) {
         charger->have_battery_state = true;
-        charger->next_screen_transition = curr_time_ms() - 1;
-        request_suspend(false);
-        reset_animation(charger->batt_anim);
-        kick_animation(charger->batt_anim);
+        if (charger->charger_connected) {
+            charger->next_screen_transition = curr_time_ms() - 1;
+            request_suspend(false);
+            reset_animation(charger->batt_anim);
+            kick_animation(charger->batt_anim);
+        }
     }
     batt_prop = props;
 }
@@ -723,6 +737,7 @@ void healthd_mode_charger_init(struct healthd_config* config) {
     ev_sync_key_state(
         std::bind(&set_key_callback, charger, std::placeholders::_1, std::placeholders::_2));
 
+    charger->ever_connected = false;
     charger->next_screen_transition = -1;
     charger->next_key_check = -1;
     charger->next_pwr_check = -1;
