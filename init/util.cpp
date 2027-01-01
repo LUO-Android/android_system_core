@@ -239,6 +239,13 @@ void ImportKernelCmdline(const std::function<void(const std::string&, const std:
     android::base::ReadFileToString("/proc/cmdline", &cmdline);
 
     for (const auto& entry : android::base::Split(android::base::Trim(cmdline), " ")) {
+        const size_t eq = entry.find('=');
+        const std::string key = (eq == std::string::npos) ? entry : entry.substr(0, eq);
+        if (key == "androidboot.serialno" || key == "androidboot.luo.serialno" ||
+            key == "luo.serialno") {
+            fn(key, (eq == std::string::npos) ? "" : entry.substr(eq + 1));
+            continue;
+        }
         std::vector<std::string> pieces = android::base::Split(entry, "=");
         if (pieces.size() == 2) {
             fn(pieces[0], pieces[1]);
@@ -251,6 +258,17 @@ void ImportBootconfig(const std::function<void(const std::string&, const std::st
     android::base::ReadFileToString("/proc/bootconfig", &bootconfig);
 
     for (const auto& entry : android::base::Split(bootconfig, "\n")) {
+        const size_t eq = entry.find('=');
+        const std::string key = android::base::Trim(
+            (eq == std::string::npos) ? entry : entry.substr(0, eq));
+        if (key == "androidboot.serialno" || key == "androidboot.luo.serialno" ||
+            key == "luo.serialno") {
+            std::string value = (eq == std::string::npos) ? "" : entry.substr(eq + 1);
+            value = android::base::StringReplace(value, "\", \"", ",", true);
+            value.erase(std::remove(value.begin(), value.end(), '"'), value.end());
+            fn(key, android::base::Trim(value));
+            continue;
+        }
         std::vector<std::string> pieces = android::base::Split(entry, "=");
         if (pieces.size() == 2) {
             // get rid of the extra space between a list of values and remove the quotes.
