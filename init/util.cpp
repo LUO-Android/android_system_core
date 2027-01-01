@@ -244,6 +244,13 @@ void import_kernel_cmdline(bool in_qemu,
     android::base::ReadFileToString("/proc/cmdline", &cmdline);
 
     for (const auto& entry : android::base::Split(android::base::Trim(cmdline), " ")) {
+        const size_t eq = entry.find('=');
+        const std::string key = (eq == std::string::npos) ? entry : entry.substr(0, eq);
+        if (key == "androidboot.serialno" || key == "androidboot.luo.serialno" ||
+            key == "luo.serialno") {
+            fn(key, (eq == std::string::npos) ? "" : entry.substr(eq + 1), in_qemu);
+            continue;
+        }
         std::vector<std::string> pieces = android::base::Split(entry, "=");
         if (pieces.size() == 2) {
             fn(pieces[0], pieces[1], in_qemu);
