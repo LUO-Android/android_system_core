@@ -41,6 +41,7 @@
 
 #include <map>
 #include <memory>
+#include <atomic>
 #include <mutex>
 #include <optional>
 #include <queue>
@@ -63,6 +64,7 @@
 #include "debug_ramdisk.h"
 #include "epoll.h"
 #include "init.h"
+#include "luo_serial.h"
 #include "persistent_properties.h"
 #include "property_type.h"
 #include "proto_utils.h"
@@ -92,7 +94,7 @@ using android::sysprop::InitProperties::is_userspace_reboot_supported;
 namespace android {
 namespace init {
 
-static bool persistent_properties_loaded = false;
+static std::atomic<bool> persistent_properties_loaded{false};
 
 static int property_set_fd = -1;
 static int from_init_socket = -1;
@@ -163,6 +165,345 @@ static bool CheckMacPerms(const std::string& name, const char* target_context,
     return has_access;
 }
 
+static std::mutex& LuoSerialMutationMutex() {
+    static auto* mutex = new std::mutex();
+    return *mutex;
+}
+
+static std::mutex& LuoUsbSerialMutex() {
+    static auto* mutex = new std::mutex();
+    return *mutex;
+}
+
+// Guarded by LuoSerialMutationMutex().
+static bool g_luo_persist_ever_mounted = false;
+// Guarded by LuoUsbSerialMutex().
+static bool g_luo_usb_serial_active = false;
+
+// Guarded by LuoUsbSerialMutex().
+static std::string& LuoUsbTargetSerial() {
+    static auto* target = new std::string();
+    return *target;
+}
+
+struct LuoCustomSerialMutation {
+    bool used_persist_partition = false;
+    bool data_written = false;
+    std::string persist_root;
+    luo_serial::PersistFileSnapshot prev_persist_snap;
+    std::string prev_custom_sn;
+    std::string prev_persisted_flag;
+    std::string next_persisted_flag;
+};
+
+static bool ForceUpdateSerialProp(const std::string& name, const std::string& value,
+                                  bool notify) {
+    if (value.size() >= PROP_VALUE_MAX) {
+        return false;
+    }
+    prop_info* pi = const_cast<prop_info*>(__system_property_find(name.c_str()));
+    int rc = -1;
+    if (pi != nullptr) {
+        rc = __system_property_update(pi, value.c_str(), value.size());
+    } else {
+        rc = __system_property_add(name.c_str(), name.size(), value.c_str(), value.size());
+    }
+    if (rc < 0) {
+        LOG(ERROR) << "Failed to update serial property " << name;
+        return false;
+    }
+    if (notify) {
+        auto lock = std::lock_guard{accept_messages_lock};
+        if (accept_messages) {
+            PropertyChanged(name, value);
+        }
+    }
+    return true;
+}
+
+static bool LuoSetPersistedStatus(const std::string& status, bool notify) {
+    if (!ForceUpdateSerialProp(luo_serial::kPropSerialPersisted, status, notify)) {
+        LOG(ERROR) << "Failed to publish " << luo_serial::kPropSerialPersisted << "=" << status;
+        return false;
+    }
+    return true;
+}
+
+static void LuoApplyUsbSerial(const std::string& effective, const char* phase) {
+    std::lock_guard<std::mutex> lock(LuoUsbSerialMutex());
+    g_luo_usb_serial_active = true;
+    LuoUsbTargetSerial() = effective;
+    auto usb_res = luo_serial::UpdateUsbSerialSysfs(effective);
+    if (usb_res.failed > 0) {
+        LOG(WARNING) << "Failed to update " << usb_res.failed
+                     << " USB serial sysfs/configfs node(s) during " << phase
+                     << "; will retry on USB lifecycle update";
+    }
+}
+
+static void LuoReapplyUsbSerialIfActive(const char* phase) {
+    std::lock_guard<std::mutex> lock(LuoUsbSerialMutex());
+    if (!g_luo_usb_serial_active) {
+        return;
+    }
+    auto usb_res = luo_serial::UpdateUsbSerialSysfs(LuoUsbTargetSerial());
+    if (usb_res.failed > 0) {
+        LOG(WARNING) << "Failed to update " << usb_res.failed
+                     << " USB serial sysfs/configfs node(s) during " << phase
+                     << "; will retry on USB lifecycle update";
+    }
+}
+
+static bool LuoPrepareCustomSerialPersist(const std::string& custom_sn,
+                                          LuoCustomSerialMutation* ctx,
+                                          std::string* error) {
+    ctx->used_persist_partition = false;
+    ctx->data_written = false;
+    ctx->persist_root.clear();
+    ctx->prev_custom_sn = GetProperty(luo_serial::kPropCustomSerial, "");
+    ctx->prev_persisted_flag = GetProperty(luo_serial::kPropSerialPersisted, "");
+
+    auto probe = luo_serial::ProbeMountedPersistRoot();
+    auto marker = luo_serial::ProbePersistSeenMarker();
+
+    if (probe.status == luo_serial::PersistMountStatus::kMounted) {
+        g_luo_persist_ever_mounted = true;
+        if (!luo_serial::RecordPersistSeenMarker()) {
+            LOG(ERROR) << "Failed to record cross-boot persist marker before serialno update";
+            ctx->next_persisted_flag = "error";
+            if (error != nullptr) {
+                *error = "Failed to record persist partition state marker";
+            }
+            return false;
+        }
+        ctx->prev_persist_snap = luo_serial::SnapshotPersistedSerialFromRoot(probe.root);
+        auto wst = luo_serial::SavePersistedSerialToRoot(probe.root, custom_sn);
+        if (wst == luo_serial::PersistWriteStatus::kFailedPreMutation) {
+            LOG(ERROR) << "Failed to persist custom serialno under " << probe.root;
+            ctx->next_persisted_flag = "error";
+            if (error != nullptr) {
+                *error = custom_sn.empty() ? "Failed to clear persisted LUO serial number"
+                                           : "Failed to save persisted LUO serial number";
+            }
+            return false;
+        }
+        ctx->used_persist_partition = true;
+        ctx->persist_root = probe.root;
+        if (wst == luo_serial::PersistWriteStatus::kCommittedUnsynced) {
+            LOG(ERROR) << "Persisted serialno mutated on disk under " << probe.root
+                       << " but directory fsync failed";
+            ctx->next_persisted_flag = "error";
+            return true;
+        }
+        ctx->next_persisted_flag = custom_sn.empty() ? "0" : "1";
+        return true;
+    }
+
+    // Reject if mount probing hit an I/O error, a cross-boot persist marker is present or
+    // unreadable, or a previously active persist mount disappeared during this boot.
+    if (probe.status == luo_serial::PersistMountStatus::kError ||
+        marker != luo_serial::PersistMarkerStatus::kAbsent ||
+        g_luo_persist_ever_mounted ||
+        ctx->prev_persisted_flag == "1") {
+        if (marker == luo_serial::PersistMarkerStatus::kPresent) {
+            g_luo_persist_ever_mounted = true;
+        }
+        LOG(ERROR) << "Persist partition unavailable for serialno update (errno=" << probe.err
+                   << ")";
+        ctx->next_persisted_flag = "error";
+        if (error != nullptr) {
+            *error = "Persist partition temporarily unavailable";
+        }
+        return false;
+    }
+
+    // Product has no supported persist mount (e.g. hi3650/eva): write /data synchronously
+    // and check durability before mutating in-memory properties.
+    auto dwst = WritePersistentPropertyChecked(luo_serial::kPropCustomSerial, custom_sn);
+    if (dwst == PersistentPropertyWriteResult::kFailedPreMutation) {
+        LOG(ERROR) << "Failed to persist custom serialno to /data persistent properties";
+        ctx->next_persisted_flag = "error";
+        if (error != nullptr) {
+            *error = "Failed to save LUO serial number to /data";
+        }
+        return false;
+    }
+    ctx->data_written = true;
+    ctx->next_persisted_flag =
+        (dwst == PersistentPropertyWriteResult::kSynced) ? "0" : "error";
+    return true;
+}
+
+static void LuoRollbackCustomSerialMutation(const LuoCustomSerialMutation& ctx,
+                                            const char* prop_err,
+                                            std::string* error) {
+    if (error != nullptr) {
+        *error = prop_err;
+    }
+    if (ctx.used_persist_partition) {
+        auto rbst = luo_serial::RestorePersistedSerialSnapshot(ctx.persist_root,
+                                                               ctx.prev_persist_snap);
+        if (rbst != luo_serial::PersistWriteStatus::kSynced) {
+            LOG(ERROR) << "Failed to roll back persisted serialno under " << ctx.persist_root
+                       << " after " << prop_err;
+            if (error != nullptr) {
+                *error += "; durable serial rollback failed";
+            }
+            if (!LuoSetPersistedStatus("error", true) && error != nullptr) {
+                *error += "; failed to update persisted status";
+            }
+        }
+    } else if (ctx.data_written) {
+        auto rbst = WritePersistentPropertyChecked(luo_serial::kPropCustomSerial,
+                                                   ctx.prev_custom_sn);
+        if (rbst != PersistentPropertyWriteResult::kSynced) {
+            LOG(ERROR) << "Failed to roll back /data persistent serialno after " << prop_err;
+            if (error != nullptr) {
+                *error += "; /data serial rollback failed";
+            }
+            if (!LuoSetPersistedStatus("error", true) && error != nullptr) {
+                *error += "; failed to update persisted status";
+            }
+        }
+    }
+}
+
+static bool LuoPublishEffectiveSerialRuntime(const std::string& custom_sn,
+                                             const std::string& persisted_flag) {
+    const std::string cmdline_sn = GetProperty(luo_serial::kPropCmdlineSerial, "");
+    const std::string real_sn = GetProperty(luo_serial::kPropRealSerial, "");
+    const std::string effective =
+        luo_serial::ResolveEffectiveSerial(custom_sn, cmdline_sn, real_sn);
+
+    // Always update even when empty so restoring without a hardware/cmdline
+    // fallback clears stale serial properties and USB descriptors.
+    bool pub_ok = true;
+    pub_ok = ForceUpdateSerialProp(luo_serial::kPropEffectiveSerial, effective, true) && pub_ok;
+    pub_ok = ForceUpdateSerialProp("ro.boot.serialno", effective, true) && pub_ok;
+    pub_ok = ForceUpdateSerialProp("ro.serialno", effective, true) && pub_ok;
+    const bool status_ok =
+        LuoSetPersistedStatus(pub_ok ? persisted_flag : "error", true);
+    LuoApplyUsbSerial(effective, "runtime");
+    return pub_ok && status_ok;
+}
+
+static void LuoSyncSerialOnPersistLoaded() {
+    std::lock_guard<std::mutex> luo_lock(LuoSerialMutationMutex());
+    auto probe = luo_serial::ProbeMountedPersistRoot();
+    auto marker = luo_serial::ProbePersistSeenMarker();
+    const std::string prop_sn = GetProperty(luo_serial::kPropCustomSerial, "");
+    std::string active_custom;
+    std::string persisted_flag = "0";
+
+    if (probe.status == luo_serial::PersistMountStatus::kMounted) {
+        g_luo_persist_ever_mounted = true;
+        const bool marker_ok = luo_serial::RecordPersistSeenMarker();
+        if (!marker_ok) {
+            LOG(ERROR) << "Failed to record cross-boot persist marker on boot";
+        }
+        auto read_res = luo_serial::ReadPersistedSerialFromRoot(probe.root);
+        switch (read_res.status) {
+            case luo_serial::PersistReadStatus::kOk:
+                active_custom = read_res.serial;
+                persisted_flag = marker_ok ? "1" : "error";
+                if (prop_sn != active_custom) {
+                    if (ForceUpdateSerialProp(luo_serial::kPropCustomSerial, active_custom,
+                                              false)) {
+                        if (WritePersistentPropertyChecked(luo_serial::kPropCustomSerial,
+                                                           active_custom) !=
+                            PersistentPropertyWriteResult::kSynced) {
+                            LOG(ERROR) << "Failed to sync /data persistent serialno on boot";
+                            persisted_flag = "error";
+                        }
+                    } else {
+                        LOG(ERROR) << "Failed to sync in-memory custom serialno on boot";
+                        persisted_flag = "error";
+                    }
+                }
+                break;
+            case luo_serial::PersistReadStatus::kEmpty:
+                // Explicit 0-byte restore sentinel on persist partition: clear any stale /data
+                // property instead of resurrecting an old override.
+                persisted_flag = marker_ok ? "0" : "error";
+                if (!prop_sn.empty()) {
+                    if (ForceUpdateSerialProp(luo_serial::kPropCustomSerial, "", false)) {
+                        if (WritePersistentPropertyChecked(luo_serial::kPropCustomSerial, "") !=
+                            PersistentPropertyWriteResult::kSynced) {
+                            LOG(ERROR) << "Failed to clear stale /data persistent serialno on boot";
+                            persisted_flag = "error";
+                        }
+                    } else {
+                        LOG(ERROR) << "Failed to clear stale in-memory custom serialno on boot";
+                        persisted_flag = "error";
+                    }
+                }
+                break;
+            case luo_serial::PersistReadStatus::kNotFound:
+                // Migrate from /data only when persist file is confirmed missing (ENOENT)
+                // and cross-boot marker is recorded on /data.
+                persisted_flag = marker_ok ? "0" : "error";
+                if (luo_serial::IsValidCustomSerial(prop_sn)) {
+                    active_custom = prop_sn;
+                    if (marker_ok) {
+                        auto wst = luo_serial::SavePersistedSerialToRoot(probe.root, active_custom);
+                        if (wst == luo_serial::PersistWriteStatus::kSynced) {
+                            persisted_flag = "1";
+                        } else {
+                            LOG(WARNING) << "Failed to durably migrate custom serialno to "
+                                         << probe.root;
+                            persisted_flag = "error";
+                        }
+                    }
+                }
+                break;
+            case luo_serial::PersistReadStatus::kInvalid:
+                LOG(WARNING) << "Ignoring invalid persisted serialno file under " << probe.root;
+                if (luo_serial::IsValidCustomSerial(prop_sn)) {
+                    active_custom = prop_sn;
+                }
+                persisted_flag = "error";
+                break;
+            case luo_serial::PersistReadStatus::kIoError:
+                LOG(WARNING) << "Failed reading persisted serialno under " << probe.root
+                             << " (errno=" << read_res.err << "); preserving durable file";
+                if (luo_serial::IsValidCustomSerial(prop_sn)) {
+                    active_custom = prop_sn;
+                }
+                persisted_flag = "error";
+                break;
+        }
+    } else if (probe.status == luo_serial::PersistMountStatus::kError ||
+               marker != luo_serial::PersistMarkerStatus::kAbsent) {
+        if (marker == luo_serial::PersistMarkerStatus::kPresent) {
+            g_luo_persist_ever_mounted = true;
+            LOG(WARNING) << "Previously mounted persist partition is unavailable on boot";
+        } else {
+            LOG(WARNING) << "Persist mount/marker probe failed on boot (errno=" << probe.err << ")";
+        }
+        if (luo_serial::IsValidCustomSerial(prop_sn)) {
+            active_custom = prop_sn;
+        }
+        persisted_flag = "error";
+    } else if (luo_serial::IsValidCustomSerial(prop_sn)) {
+        active_custom = prop_sn;
+        persisted_flag = "0";
+    }
+
+    const std::string cmdline_sn = GetProperty(luo_serial::kPropCmdlineSerial, "");
+    const std::string real_sn = GetProperty(luo_serial::kPropRealSerial, "");
+    const std::string effective =
+        luo_serial::ResolveEffectiveSerial(active_custom, cmdline_sn, real_sn);
+    bool pub_ok = ForceUpdateSerialProp(luo_serial::kPropEffectiveSerial, effective, false);
+    if (!effective.empty()) {
+        pub_ok = ForceUpdateSerialProp("ro.boot.serialno", effective, false) && pub_ok;
+        pub_ok = ForceUpdateSerialProp("ro.serialno", effective, false) && pub_ok;
+        LuoApplyUsbSerial(effective, "boot");
+    }
+    if (!LuoSetPersistedStatus(pub_ok ? persisted_flag : "error", false)) {
+        LOG(ERROR) << "Boot LUO serial persisted status publication failed";
+    }
+}
+
 static uint32_t PropertySet(const std::string& name, const std::string& value, std::string* error) {
     size_t valuelen = value.size();
 
@@ -176,6 +517,28 @@ static uint32_t PropertySet(const std::string& name, const std::string& value, s
         return PROP_ERROR_INVALID_VALUE;
     }
 
+    if (name == luo_serial::kPropCustomSerial && !value.empty() &&
+        !luo_serial::IsValidCustomSerial(value)) {
+        *error = "Invalid LUO custom serial number";
+        return PROP_ERROR_INVALID_VALUE;
+    }
+
+    std::unique_lock<std::mutex> luo_serial_lock;
+    LuoCustomSerialMutation luo_ctx;
+    bool luo_runtime_mutation = false;
+    bool luo_publish_failed = false;
+    if (name == luo_serial::kPropCustomSerial) {
+        luo_serial_lock = std::unique_lock<std::mutex>(LuoSerialMutationMutex());
+        luo_runtime_mutation = persistent_properties_loaded.load(std::memory_order_acquire);
+        if (luo_runtime_mutation &&
+            !LuoPrepareCustomSerialPersist(value, &luo_ctx, error)) {
+            if (!LuoSetPersistedStatus(luo_ctx.next_persisted_flag, true) && error != nullptr) {
+                *error += "; failed to update persisted status";
+            }
+            return PROP_ERROR_SET_FAILED;
+        }
+    }
+
     prop_info* pi = (prop_info*) __system_property_find(name.c_str());
     if (pi != nullptr) {
         // ro.* properties are actually "write-once".
@@ -184,18 +547,50 @@ static uint32_t PropertySet(const std::string& name, const std::string& value, s
             return PROP_ERROR_READ_ONLY_PROPERTY;
         }
 
-        __system_property_update(pi, value.c_str(), valuelen);
+        if (__system_property_update(pi, value.c_str(), valuelen) < 0) {
+            if (luo_runtime_mutation) {
+                LuoRollbackCustomSerialMutation(luo_ctx, "__system_property_update failed",
+                                                error);
+            } else {
+                *error = "__system_property_update failed";
+            }
+            return PROP_ERROR_SET_FAILED;
+        }
     } else {
         int rc = __system_property_add(name.c_str(), name.size(), value.c_str(), valuelen);
         if (rc < 0) {
-            *error = "__system_property_add failed";
+            if (luo_runtime_mutation) {
+                LuoRollbackCustomSerialMutation(luo_ctx, "__system_property_add failed", error);
+            } else {
+                *error = "__system_property_add failed";
+            }
             return PROP_ERROR_SET_FAILED;
         }
     }
 
+    if (luo_runtime_mutation) {
+        if (luo_ctx.used_persist_partition) {
+            if (WritePersistentPropertyChecked(name, value) !=
+                PersistentPropertyWriteResult::kSynced) {
+                LOG(ERROR) << "Failed to mirror custom serialno to /data persistent properties";
+                luo_ctx.next_persisted_flag = "error";
+            }
+        }
+        if (!LuoPublishEffectiveSerialRuntime(value, luo_ctx.next_persisted_flag)) {
+            luo_publish_failed = true;
+            *error = "Failed to publish updated LUO serial properties";
+        }
+    } else if (name == "sys.usb.config" || name == "sys.usb.state" ||
+               name == "sys.usb.ffs.ready" ||
+               (name == "sys.boot_completed" && value == "1")) {
+        LuoReapplyUsbSerialIfActive("usb-lifecycle");
+    }
+
     // Don't write properties to disk until after we have read all default
     // properties to prevent them from being overwritten by default values.
-    if (persistent_properties_loaded && StartsWith(name, "persist.")) {
+    if (persistent_properties_loaded.load(std::memory_order_acquire) &&
+        StartsWith(name, "persist.") &&
+        name != luo_serial::kPropCustomSerial) {
         WritePersistentProperty(name, value);
     }
     // If init hasn't started its main loop, then it won't be handling property changed messages
@@ -203,6 +598,9 @@ static uint32_t PropertySet(const std::string& name, const std::string& value, s
     auto lock = std::lock_guard{accept_messages_lock};
     if (accept_messages) {
         PropertyChanged(name, value);
+    }
+    if (luo_publish_failed) {
+        return PROP_ERROR_SET_FAILED;
     }
     return PROP_SUCCESS;
 }
@@ -1021,7 +1419,7 @@ static void ExportKernelBootProps() {
     }
 }
 
-static void ProcessKernelDt() {
+static void ProcessKernelDt(luo_serial::BootSerialCollector* boot_serial) {
     if (!is_android_dt_value_expected("compatible", "android,firmware")) {
         return;
     }
@@ -1039,18 +1437,31 @@ static void ProcessKernelDt() {
 
         std::string file_name = get_android_dt_dir() + dp->d_name;
 
-        android::base::ReadFileToString(file_name, &dt_file);
+        if (!android::base::ReadFileToString(file_name, &dt_file)) {
+            continue;
+        }
         std::replace(dt_file.begin(), dt_file.end(), ',', '.');
 
-        InitPropertySet("ro.boot."s + dp->d_name, dt_file);
+        if (!strcmp(dp->d_name, "serialno")) {
+            boot_serial->AddDtSerial(dt_file);
+        } else if (!strcmp(dp->d_name, "luo.serialno")) {
+            boot_serial->AddDtExplicitOverride(dt_file);
+        } else {
+            InitPropertySet("ro.boot."s + dp->d_name, dt_file);
+        }
     }
 }
 
-static void ProcessKernelCmdline() {
+static void ProcessKernelCmdline(luo_serial::BootSerialCollector* boot_serial) {
     bool for_emulator = false;
     ImportKernelCmdline([&](const std::string& key, const std::string& value) {
         if (key == "qemu") {
             for_emulator = true;
+        } else if (key == luo_serial::kCmdlineSerialKey) {
+            boot_serial->AddCmdlineSerial(value);
+        } else if (key == luo_serial::kCmdlineOverrideKey ||
+                   key == luo_serial::kCmdlineShortOverrideKey) {
+            boot_serial->AddCmdlineExplicitOverride(value);
         } else if (StartsWith(key, "androidboot.")) {
             InitPropertySet("ro.boot." + key.substr(12), value);
         }
@@ -1061,6 +1472,21 @@ static void ProcessKernelCmdline() {
             // In the emulator, export any kernel option with the "ro.kernel." prefix.
             InitPropertySet("ro.kernel." + key, value);
         });
+    }
+}
+
+static void ExportLuoBootSerial(const luo_serial::BootSerialCollector& boot_serial) {
+    InitPropertySet(luo_serial::kPropSerialAware, "1");
+    auto resolved = boot_serial.Resolve();
+    if (!resolved.real_sn.empty()) {
+        InitPropertySet(luo_serial::kPropRealSerial, resolved.real_sn);
+    }
+    if (!resolved.cmdline_sn.empty()) {
+        InitPropertySet(luo_serial::kPropCmdlineSerial, resolved.cmdline_sn);
+    }
+    if (!resolved.effective_sn.empty()) {
+        InitPropertySet("ro.boot.serialno", resolved.effective_sn);
+        InitPropertySet(luo_serial::kPropEffectiveSerial, resolved.effective_sn);
     }
 }
 
@@ -1080,8 +1506,10 @@ void PropertyInit() {
 
     // If arguments are passed both on the command line and in DT,
     // properties set in DT always have priority over the command-line ones.
-    ProcessKernelDt();
-    ProcessKernelCmdline();
+    luo_serial::BootSerialCollector boot_serial;
+    ProcessKernelDt(&boot_serial);
+    ProcessKernelCmdline(&boot_serial);
+    ExportLuoBootSerial(boot_serial);
 
     // Propagate the kernel variables to internal variables
     // used by init as well as the current required properties.
@@ -1112,8 +1540,9 @@ static void HandleInitSocket() {
                 InitPropertySet(persistent_property_record.name(),
                                 persistent_property_record.value());
             }
+            LuoSyncSerialOnPersistLoaded();
             InitPropertySet("ro.persistent_properties.ready", "true");
-            persistent_properties_loaded = true;
+            persistent_properties_loaded.store(true, std::memory_order_release);
             break;
         }
         default:

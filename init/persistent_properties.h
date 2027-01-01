@@ -26,7 +26,15 @@ namespace android {
 namespace init {
 
 PersistentProperties LoadPersistentProperties();
+enum class PersistentPropertyWriteResult {
+    kSynced,
+    kCommittedUnsynced,
+    kFailedPreMutation,
+};
+
 void WritePersistentProperty(const std::string& name, const std::string& value);
+PersistentPropertyWriteResult WritePersistentPropertyChecked(const std::string& name,
+                                                             const std::string& value);
 
 // Exposed only for testing
 Result<PersistentProperties> LoadPersistentPropertyFile();
