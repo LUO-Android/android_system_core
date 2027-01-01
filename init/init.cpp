@@ -52,6 +52,7 @@
 #include "init_first_stage.h"
 #include "keychords.h"
 #include "log.h"
+#include "luo_serial.h"
 #include "property_service.h"
 #include "reboot.h"
 #include "security.h"
@@ -344,6 +345,8 @@ static Result<Success> console_init_action(const BuiltinArguments& args) {
     return Success();
 }
 
+static luo_serial::BootSerialCollector g_luo_boot_serial;
+
 static void import_kernel_nv(const std::string& key, const std::string& value, bool for_emulator) {
     if (key.empty()) return;
 
@@ -355,6 +358,11 @@ static void import_kernel_nv(const std::string& key, const std::string& value, b
 
     if (key == "qemu") {
         strlcpy(qemu, value.c_str(), sizeof(qemu));
+    } else if (key == luo_serial::kCmdlineSerialKey) {
+        g_luo_boot_serial.AddCmdlineSerial(value);
+    } else if (key == luo_serial::kCmdlineOverrideKey ||
+               key == luo_serial::kCmdlineShortOverrideKey) {
+        g_luo_boot_serial.AddCmdlineExplicitOverride(value);
     } else if (android::base::StartsWith(key, "androidboot.")) {
         property_set("ro.boot." + key.substr(12), value);
     }
@@ -408,10 +416,33 @@ static void process_kernel_dt() {
 
         std::string file_name = get_android_dt_dir() + dp->d_name;
 
-        android::base::ReadFileToString(file_name, &dt_file);
+        if (!android::base::ReadFileToString(file_name, &dt_file)) {
+            continue;
+        }
         std::replace(dt_file.begin(), dt_file.end(), ',', '.');
 
-        property_set("ro.boot."s + dp->d_name, dt_file);
+        if (!strcmp(dp->d_name, "serialno")) {
+            g_luo_boot_serial.AddDtSerial(dt_file);
+        } else if (!strcmp(dp->d_name, "luo.serialno")) {
+            g_luo_boot_serial.AddDtExplicitOverride(dt_file);
+        } else {
+            property_set("ro.boot."s + dp->d_name, dt_file);
+        }
+    }
+}
+
+static void export_luo_boot_serial() {
+    property_set(luo_serial::kPropSerialAware, "1");
+    auto resolved = g_luo_boot_serial.Resolve();
+    if (!resolved.real_sn.empty()) {
+        property_set(luo_serial::kPropRealSerial, resolved.real_sn);
+    }
+    if (!resolved.cmdline_sn.empty()) {
+        property_set(luo_serial::kPropCmdlineSerial, resolved.cmdline_sn);
+    }
+    if (!resolved.effective_sn.empty()) {
+        property_set("ro.boot.serialno", resolved.effective_sn);
+        property_set(luo_serial::kPropEffectiveSerial, resolved.effective_sn);
     }
 }
 
@@ -665,6 +696,7 @@ int main(int argc, char** argv) {
     // properties set in DT always have priority over the command-line ones.
     process_kernel_dt();
     process_kernel_cmdline();
+    export_luo_boot_serial();
 
     // Propagate the kernel variables to internal variables
     // used by init as well as the current required properties.
