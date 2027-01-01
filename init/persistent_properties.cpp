@@ -23,6 +23,7 @@
 #include <sys/types.h>
 
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 
 #include <android-base/file.h>
@@ -168,41 +169,114 @@ Result<PersistentProperties> LoadPersistentPropertyFile() {
     return persistent_properties;
 }
 
-Result<void> WritePersistentPropertyFile(const PersistentProperties& persistent_properties) {
+namespace {
+
+std::mutex& PersistentPropertyWriteMutex() {
+    static auto* mutex = new std::mutex();
+    return *mutex;
+}
+
+bool g_persist_dir_unsynced = false;
+
+bool SyncPersistentPropertyDir(std::string* error_out, int* err_out) {
+    if (err_out) *err_out = 0;
+    const std::string dir = Dirname(persistent_property_filename);
+    unique_fd dir_fd(TEMP_FAILURE_RETRY(open(dir.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC)));
+    if (dir_fd == -1) {
+        if (err_out) *err_out = errno;
+        if (error_out) *error_out = "Unable to open persistent properties directory for fsync()";
+        return false;
+    }
+    const bool dir_synced = (fsync(dir_fd.get()) == 0);
+    const int sync_errno = dir_synced ? 0 : errno;
+    const bool dir_closed = (close(dir_fd.release()) == 0);
+    const int close_errno = dir_closed ? 0 : errno;
+    if (!dir_synced || !dir_closed) {
+        if (err_out) *err_out = !dir_synced ? sync_errno : close_errno;
+        if (error_out) *error_out = "Unable to fsync persistent properties directory";
+        return false;
+    }
+    return true;
+}
+
+PersistentPropertyWriteResult WritePersistentPropertyFileStatus(
+        const PersistentProperties& persistent_properties, std::string* error_out,
+        int* err_out = nullptr) {
+    if (err_out) *err_out = 0;
     const std::string temp_filename = persistent_property_filename + ".tmp";
     unique_fd fd(TEMP_FAILURE_RETRY(
         open(temp_filename.c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_TRUNC | O_CLOEXEC, 0600)));
     if (fd == -1) {
-        return ErrnoError() << "Could not open temporary properties file";
+        if (err_out) *err_out = errno;
+        if (error_out) *error_out = "Could not open temporary properties file";
+        return PersistentPropertyWriteResult::kFailedPreMutation;
     }
     std::string serialized_string;
     if (!persistent_properties.SerializeToString(&serialized_string)) {
-        return Error() << "Unable to serialize properties";
+        fd.reset();
+        unlink(temp_filename.c_str());
+        if (error_out) *error_out = "Unable to serialize properties";
+        return PersistentPropertyWriteResult::kFailedPreMutation;
     }
     if (!WriteStringToFd(serialized_string, fd)) {
-        return ErrnoError() << "Unable to write file contents";
+        const int saved_errno = errno;
+        fd.reset();
+        unlink(temp_filename.c_str());
+        if (err_out) *err_out = saved_errno;
+        if (error_out) *error_out = "Unable to write file contents";
+        return PersistentPropertyWriteResult::kFailedPreMutation;
     }
-    fsync(fd.get());
-    fd.reset();
+    if (fsync(fd.get()) != 0) {
+        const int saved_errno = errno;
+        fd.reset();
+        unlink(temp_filename.c_str());
+        if (err_out) *err_out = saved_errno;
+        if (error_out) *error_out = "Unable to fsync temporary persistent property file";
+        return PersistentPropertyWriteResult::kFailedPreMutation;
+    }
+    if (close(fd.release()) != 0) {
+        const int saved_errno = errno;
+        unlink(temp_filename.c_str());
+        if (err_out) *err_out = saved_errno;
+        if (error_out) *error_out = "Unable to close temporary persistent property file";
+        return PersistentPropertyWriteResult::kFailedPreMutation;
+    }
 
     if (rename(temp_filename.c_str(), persistent_property_filename.c_str())) {
-        int saved_errno = errno;
+        const int saved_errno = errno;
         unlink(temp_filename.c_str());
-        return Error(saved_errno) << "Unable to rename persistent property file";
+        if (err_out) *err_out = saved_errno;
+        if (error_out) *error_out = "Unable to rename persistent property file";
+        return PersistentPropertyWriteResult::kFailedPreMutation;
     }
 
     // rename() is atomic with regards to the kernel's filesystem buffers, but the parent
-    // directories must be fsync()'ed otherwise, the rename is not necessarily written to storage.
-    // Note in this case, that the source and destination directories are the same, so only one
-    // fsync() is required.
-    auto dir = Dirname(persistent_property_filename);
-    auto dir_fd = unique_fd{open(dir.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC)};
-    if (dir_fd < 0) {
-        return ErrnoError() << "Unable to open persistent properties directory for fsync()";
+    // directory must be fsync()'ed so the rename reaches durable storage.
+    if (!SyncPersistentPropertyDir(error_out, err_out)) {
+        return PersistentPropertyWriteResult::kCommittedUnsynced;
     }
-    fsync(dir_fd.get());
 
-    return {};
+    return PersistentPropertyWriteResult::kSynced;
+}
+
+}  // namespace
+
+Result<void> WritePersistentPropertyFile(const PersistentProperties& persistent_properties) {
+    std::lock_guard<std::mutex> lock(PersistentPropertyWriteMutex());
+    std::string error_msg;
+    int saved_errno = 0;
+    auto st = WritePersistentPropertyFileStatus(persistent_properties, &error_msg, &saved_errno);
+    if (st == PersistentPropertyWriteResult::kSynced) {
+        g_persist_dir_unsynced = false;
+        return {};
+    }
+    if (st == PersistentPropertyWriteResult::kCommittedUnsynced) {
+        g_persist_dir_unsynced = true;
+    }
+    if (saved_errno != 0) {
+        return Error(saved_errno) << error_msg;
+    }
+    return Error() << error_msg;
 }
 
 PersistentProperties LoadPersistentPropertiesFromMemory() {
@@ -225,10 +299,15 @@ PersistentProperties LoadPersistentPropertiesFromMemory() {
 
 // Persistent properties are not written often, so we rather not keep any data in memory and read
 // then rewrite the persistent property file for each update.
-void WritePersistentProperty(const std::string& name, const std::string& value) {
-    auto persistent_properties = LoadPersistentPropertyFile();
+namespace {
 
-    if (!persistent_properties.ok()) {
+PersistentPropertyWriteResult WritePersistentPropertyLocked(
+        const std::string& name, const std::string& value, bool require_dir_sync_on_unchanged) {
+    std::lock_guard<std::mutex> lock(PersistentPropertyWriteMutex());
+    auto persistent_properties = LoadPersistentPropertyFile();
+    const bool loaded_from_file = persistent_properties.ok();
+
+    if (!loaded_from_file) {
         LOG(ERROR) << "Recovering persistent properties from memory: "
                    << persistent_properties.error();
         persistent_properties = LoadPersistentPropertiesFromMemory();
@@ -237,8 +316,20 @@ void WritePersistentProperty(const std::string& name, const std::string& value) 
                            persistent_properties->mutable_properties()->end(),
                            [&name](const auto& record) { return record.name() == name; });
     if (it != persistent_properties->mutable_properties()->end()) {
-        if (it->value() == value) {
-            return;
+        if (loaded_from_file && it->value() == value) {
+            if (!require_dir_sync_on_unchanged && !g_persist_dir_unsynced) {
+                return PersistentPropertyWriteResult::kSynced;
+            }
+            std::string sync_err;
+            int saved_errno = 0;
+            if (SyncPersistentPropertyDir(&sync_err, &saved_errno)) {
+                g_persist_dir_unsynced = false;
+                return PersistentPropertyWriteResult::kSynced;
+            }
+            g_persist_dir_unsynced = true;
+            LOG(ERROR) << "Could not sync persistent properties directory: " << sync_err
+                       << " (errno=" << saved_errno << ")";
+            return PersistentPropertyWriteResult::kCommittedUnsynced;
         }
         it->set_name(name);
         it->set_value(value);
@@ -246,9 +337,31 @@ void WritePersistentProperty(const std::string& name, const std::string& value) 
         AddPersistentProperty(name, value, &persistent_properties.value());
     }
 
-    if (auto result = WritePersistentPropertyFile(*persistent_properties); !result.ok()) {
-        LOG(ERROR) << "Could not store persistent property: " << result.error();
+    std::string error_msg;
+    int saved_errno = 0;
+    auto result =
+        WritePersistentPropertyFileStatus(*persistent_properties, &error_msg, &saved_errno);
+    if (result == PersistentPropertyWriteResult::kSynced) {
+        g_persist_dir_unsynced = false;
+    } else {
+        if (result == PersistentPropertyWriteResult::kCommittedUnsynced) {
+            g_persist_dir_unsynced = true;
+        }
+        LOG(ERROR) << "Could not store persistent property: " << error_msg
+                   << " (errno=" << saved_errno << ")";
     }
+    return result;
+}
+
+}  // namespace
+
+PersistentPropertyWriteResult WritePersistentPropertyChecked(const std::string& name,
+                                                             const std::string& value) {
+    return WritePersistentPropertyLocked(name, value, /*require_dir_sync_on_unchanged=*/true);
+}
+
+void WritePersistentProperty(const std::string& name, const std::string& value) {
+    (void)WritePersistentPropertyLocked(name, value, /*require_dir_sync_on_unchanged=*/false);
 }
 
 PersistentProperties LoadPersistentProperties() {
